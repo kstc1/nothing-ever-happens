@@ -16,6 +16,13 @@ from typing import NamedTuple
 import aiohttp
 
 from bot.config import NothingHappensConfig
+from bot.data_api import (
+    fetch_wallet_positions_async,
+    position_condition_id,
+    position_current_size,
+    position_current_value,
+    position_token_id,
+)
 from bot.models import LimitOrderIntent, OpenOrder, OrderBookSnapshot, Side
 from bot.nothing_happens_control import NothingHappensControlState
 from bot.order_status import is_resting_polymarket_order_status, normalize_order_status
@@ -32,12 +39,9 @@ logger = logging.getLogger(__name__)
 
 LIMIT_ORDER_POLL_INTERVAL_SEC = 30
 
-DATA_API_BASE = "https://data-api.polymarket.com"
-POSITIONS_ENDPOINT = f"{DATA_API_BASE}/positions"
 BALANCE_DUST_THRESHOLD = 0.01
 POSITION_GRACE_SEC = 300.0
 POSITIONS_FETCH_TIMEOUT_SEC = 30.0
-POSITIONS_PAGE_LIMIT = 100
 SUCCESS_ORDER_STATUSES = {"matched", "filled", "simulated"}
 
 
@@ -190,8 +194,20 @@ def _position_snapshot_from_local(position: LocalPosition) -> PositionSnapshot:
 
 
 def _position_snapshot_from_api(position: dict, market: StandaloneMarket | None) -> PositionSnapshot:
+    slug = str(position.get("slug") or "")
+    if not slug:
+        logger.error(
+            "position_snapshot_missing_slug condition_id=%s token_id=%s",
+            position_condition_id(position),
+            position_token_id(position),
+        )
+        raise ValueError("position row missing slug")
     title = str(position.get("title") or (market.question if market is not None else ""))
-    end_date = str(position.get("endDate") or (market.end_date if market is not None else ""))
+    end_date = str(
+        position.get("endDate")
+        or position.get("end_date")
+        or (market.end_date if market is not None else "")
+    )
     if market is not None:
         end_ts = market.end_ts
     elif end_date:
@@ -202,62 +218,36 @@ def _position_snapshot_from_api(position: dict, market: StandaloneMarket | None)
     else:
         end_ts = 0.0
     return PositionSnapshot(
-        slug=str(position.get("slug") or ""),
+        slug=slug,
         title=title,
         outcome=str(position.get("outcome") or ""),
-        asset=str(position.get("asset") or ""),
-        condition_id=str(position.get("conditionId") or (market.condition_id if market is not None else "")),
-        size=_safe_float(position.get("size")),
-        avg_price=_safe_float(position.get("avgPrice")),
-        initial_value=_safe_float(position.get("initialValue")),
-        current_price=_safe_float(position.get("curPrice")),
-        current_value=_safe_float(position.get("currentValue")),
-        pnl_usd=_safe_float(position.get("cashPnl")),
-        pnl_pct=_safe_float(position.get("percentPnl")),
+        asset=position_token_id(position),
+        condition_id=position_condition_id(position)
+        or (market.condition_id if market is not None else ""),
+        size=position_current_size(position),
+        avg_price=_safe_float(position.get("avg_price") or position.get("avgPrice")),
+        initial_value=_safe_float(position.get("initial_value") or position.get("initialValue")),
+        current_price=_safe_float(position.get("cur_price") or position.get("curPrice")),
+        current_value=position_current_value(position),
+        pnl_usd=_safe_float(position.get("cash_pnl") or position.get("cashPnl")),
+        pnl_pct=_safe_float(position.get("percent_pnl") or position.get("percentPnl")),
         end_date=end_date,
         eta_seconds=_eta_seconds(end_ts),
         source="data_api",
     )
 
 
-def _extract_positions_payload(payload) -> list[dict]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
-        if "data" in payload and isinstance(payload.get("data"), list):
-            return [item for item in payload["data"] if isinstance(item, dict)]
-        if "positions" in payload and isinstance(payload.get("positions"), list):
-            return [item for item in payload["positions"] if isinstance(item, dict)]
-        raise ValueError("positions response missing data/positions list")
-    raise ValueError("unexpected positions response payload")
-
-
 async def _fetch_open_positions(
     session: aiohttp.ClientSession,
     wallet_address: str,
 ) -> list[dict]:
-    all_positions: list[dict] = []
-    offset = 0
-    timeout = aiohttp.ClientTimeout(total=POSITIONS_FETCH_TIMEOUT_SEC)
-    while True:
-        async with session.get(
-            POSITIONS_ENDPOINT,
-            params={
-                "user": wallet_address,
-                "redeemable": "false",
-                "sizeThreshold": "0",
-                "limit": str(POSITIONS_PAGE_LIMIT),
-                "offset": str(offset),
-            },
-            timeout=timeout,
-        ) as resp:
-            resp.raise_for_status()
-            payload = await resp.json()
-        page = _extract_positions_payload(payload)
-        all_positions.extend(page)
-        if len(page) < POSITIONS_PAGE_LIMIT:
-            return all_positions
-        offset += len(page)
+    return await fetch_wallet_positions_async(
+        session,
+        wallet_address,
+        status="OPEN",
+        exclude_redeemable=True,
+        timeout_sec=POSITIONS_FETCH_TIMEOUT_SEC,
+    )
 
 
 def market_passes_strategy_lifecycle(market: StandaloneMarket, cfg: NothingHappensConfig) -> bool:
