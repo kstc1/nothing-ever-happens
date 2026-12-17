@@ -763,6 +763,7 @@ class NothingHappensRuntime:
         try:
             markets = await fetch_candidate_markets(
                 self.session,
+                max_end_date_months=self.cfg.max_end_date_months,
                 excluded_keywords=self.cfg.excluded_keywords,
                 excluded_title_phrases=self.cfg.excluded_title_phrases,
             )

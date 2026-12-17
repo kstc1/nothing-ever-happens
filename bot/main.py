@@ -192,6 +192,7 @@ async def run():
             "price_poll_interval_sec": strategy_cfg.price_poll_interval_sec,
             "market_refresh_interval_sec": strategy_cfg.market_refresh_interval_sec,
             "max_new_positions": strategy_cfg.max_new_positions,
+            "max_end_date_months": strategy_cfg.max_end_date_months,
         },
     )
 

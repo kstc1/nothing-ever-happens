@@ -707,6 +707,18 @@ async def test_fetch_open_positions_rejects_unexpected_success_payload() -> None
 
 
 @pytest.mark.asyncio
+async def test_refresh_markets_passes_max_end_date_months() -> None:
+    runtime = _make_runtime(cfg=NothingHappensConfig(max_end_date_months=9))
+    fetch_mock = AsyncMock(return_value=[])
+
+    with patch("bot.strategy.nothing_happens.fetch_candidate_markets", new=fetch_mock):
+        await runtime._refresh_markets()
+
+    fetch_mock.assert_awaited_once()
+    assert fetch_mock.await_args.kwargs["max_end_date_months"] == 9
+
+
+@pytest.mark.asyncio
 async def test_refresh_markets_preserves_existing_universe_on_fetch_failure() -> None:
     runtime = _make_runtime()
     existing_market = _make_market(slug="existing-market")

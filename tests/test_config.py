@@ -69,6 +69,7 @@ def test_load_nothing_happens_config_defaults(tmp_path, monkeypatch) -> None:
     assert strategy.max_entry_price == 0.65
     assert strategy.max_new_positions == -1
     assert strategy.strict_portfolio_pct_cap is False
+    assert strategy.max_end_date_months == 3
 
 
 def test_load_nothing_happens_config_applies_env_overrides(tmp_path, monkeypatch) -> None:

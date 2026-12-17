@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from bot.secret_str import SecretStr
+from bot.standalone_markets import DEFAULT_MAX_END_DATE_MONTHS
 
 
 SUPPORTED_RUNTIME = "nothing_happens"
@@ -184,6 +185,7 @@ class NothingHappensConfig:
     limit_order_max_age_sec: float = float("inf")
     max_positions_per_category: int = -1
     strict_portfolio_pct_cap: bool = False
+    max_end_date_months: int = DEFAULT_MAX_END_DATE_MONTHS
     # Substrings matched only against Gamma tag label/slug (embedded ``tags`` or GET /markets/{id}/tags).
     excluded_keywords: frozenset[str] = frozenset()
     excluded_title_phrases: frozenset[str] = frozenset()
@@ -313,6 +315,10 @@ def _load_nothing_happens_config(
             "PM_NH_STRICT_PORTFOLIO_PCT_CAP",
             bool(strat.get("strict_portfolio_pct_cap", False)),
         ),
+        max_end_date_months=_env_int(
+            "PM_NH_MAX_END_DATE_MONTHS",
+            int(strat.get("max_end_date_months", DEFAULT_MAX_END_DATE_MONTHS)),
+        ),
         excluded_keywords=frozenset(str(k).lower() for k in strat.get("excluded_keywords", [])),
         excluded_title_phrases=frozenset(str(p).lower() for p in strat.get("excluded_title_phrases", [])),
     )
@@ -383,3 +389,5 @@ def _validate_nothing_happens_config(cfg: NothingHappensConfig) -> None:
         raise ValueError("limit_order_max_age_sec must be positive or omitted (infinity)")
     if cfg.max_positions_per_category != -1 and cfg.max_positions_per_category < 1:
         raise ValueError("max_positions_per_category must be -1 (unlimited) or >= 1")
+    if cfg.max_end_date_months < 1:
+        raise ValueError(f"max_end_date_months must be >= 1, got {cfg.max_end_date_months}")
