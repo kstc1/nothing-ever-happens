@@ -13,7 +13,7 @@ class ExchangeClient(Protocol):
     def get_market_rules(self, token_id: str) -> MarketRules | None:
         ...
 
-    def get_open_orders(self, token_id: str) -> list[OpenOrder]:
+    def get_open_orders(self, token_id: str, *, condition_id: str | None = None) -> list[OpenOrder]:
         ...
 
     def get_all_open_orders(self) -> list[OpenOrder]:

@@ -60,7 +60,8 @@ class PaperExchangeClient:
             timestamp=int(time.time() * 1000),
         )
 
-    def get_open_orders(self, token_id: str) -> list[OpenOrder]:
+    def get_open_orders(self, token_id: str, *, condition_id: str | None = None) -> list[OpenOrder]:
+        _ = condition_id
         return [o for o in self._open_orders if o.token_id == token_id]
 
     def get_order(self, order_id: str) -> OpenOrder | None:

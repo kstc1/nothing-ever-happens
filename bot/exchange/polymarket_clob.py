@@ -173,12 +173,33 @@ class PolymarketClobExchangeClient:
         except Exception as e:
             logger.warning("warm_token_cache failed for %s: %s", token_id[:20], e)
 
-    def get_open_orders(self, token_id: str) -> list[OpenOrder]:
+    def get_open_orders(self, token_id: str, *, condition_id: str | None = None) -> list[OpenOrder]:
         if not self.private_key:
             return []
 
         self._clob_acquire()
-        raw_orders = self.client.get_open_orders(self._open_order_params(asset_id=token_id))
+        tid = str(token_id).strip()
+        market = str(condition_id or "").strip()
+        if tid and market:
+            params = self._open_order_params(asset_id=tid, market=market)
+        elif tid:
+            logger.warning(
+                "get_open_orders_missing_condition_id asset_prefix=%s - using unfiltered data/orders and filtering client-side",
+                tid[:20],
+            )
+            params = self._open_order_params()
+        else:
+            params = self._open_order_params()
+        raw_orders = self.client.get_open_orders(params)
+        if tid and not market:
+            filtered: list[Any] = []
+            for raw in raw_orders:
+                if not isinstance(raw, dict):
+                    continue
+                order_token = str(raw.get("asset_id") or raw.get("token_id") or "")
+                if order_token == tid:
+                    filtered.append(raw)
+            raw_orders = filtered
         parsed: list[OpenOrder] = []
         for raw in raw_orders:
             try:

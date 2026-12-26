@@ -399,3 +399,25 @@ def test_ensure_conditional_token_approvals_requires_explicit_rpc() -> None:
             chain_id=137,
             rpc_url="",
         )
+
+
+def test_get_open_orders_passes_market_with_asset_id() -> None:
+    recorded: list[SimpleNamespace] = []
+
+    class _OrdersStub:
+        def get_open_orders(self, params):
+            recorded.append(params)
+            return []
+
+    client = object.__new__(PolymarketClobExchangeClient)
+    client.private_key = SecretStr("0xabc")
+    client._clob_acquire = lambda: None
+    client._open_order_params = lambda **kwargs: SimpleNamespace(**kwargs)
+    client._parse_order_snapshot = lambda raw, default_token_id=None: raw
+    client.client = _OrdersStub()
+
+    client.get_open_orders("45854849814276233908585607542189862966144263280898114976275191823654186765", condition_id="0xcondition")
+
+    assert len(recorded) == 1
+    assert recorded[0].asset_id == "45854849814276233908585607542189862966144263280898114976275191823654186765"
+    assert recorded[0].market == "0xcondition"

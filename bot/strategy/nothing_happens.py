@@ -832,13 +832,21 @@ class NothingHappensRuntime:
             logger.warning("nothing_happens_fetch_all_open_orders_failed: %s", exc)
             return None
 
-    async def _get_open_orders_for_asset_list(self, token_id: str) -> list[OpenOrder] | None:
+    async def _get_open_orders_for_asset_list(
+        self,
+        token_id: str,
+        *,
+        condition_id: str | None = None,
+    ) -> list[OpenOrder] | None:
         """List open orders for one asset id (narrower venue filter); None on failure."""
         if not hasattr(self.exchange, "get_open_orders"):
             return None
         try:
             return await asyncio.wait_for(
-                _run_blocking(self.background_executor, self.exchange.get_open_orders, token_id),
+                _run_blocking(
+                    self.background_executor,
+                    lambda: self.exchange.get_open_orders(token_id, condition_id=condition_id),
+                ),
                 timeout=20.0,
             )
         except Exception as exc:
@@ -1603,7 +1611,10 @@ class NothingHappensRuntime:
 
         Returning True means the caller must not submit another POST (open_limit_pending).
         """
-        per_asset = await self._get_open_orders_for_asset_list(market.no_token_id)
+        per_asset = await self._get_open_orders_for_asset_list(
+            market.no_token_id,
+            condition_id=market.condition_id,
+        )
         orders_for_precheck: list[OpenOrder] | None = per_asset
         if orders_for_precheck is None:
             orders_for_precheck = await self._get_all_open_orders_list()
