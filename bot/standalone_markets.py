@@ -511,18 +511,24 @@ async def _iter_open_market_batches(
     session: aiohttp.ClientSession,
     *,
     max_pages: int | None = None,
+    order: str | None = None,
+    ascending: bool | None = None,
 ):
     offset = 0
     pages_in_burst = 0
     retries = 0
     pages_fetched = 0
     while True:
-        params = {
+        params: dict[str, str] = {
             "active": "true",
             "closed": "false",
             "limit": str(PAGE_LIMIT),
             "offset": str(offset),
         }
+        if order is not None:
+            params["order"] = order
+        if ascending is not None:
+            params["ascending"] = "true" if ascending else "false"
         try:
             async with session.get(
                 f"{GAMMA_API}/markets",
@@ -663,6 +669,8 @@ async def fetch_candidate_markets(
     excluded_keywords: frozenset[str] = frozenset(),
     excluded_title_phrases: frozenset[str] = frozenset(),
     max_gamma_pages: int | None = None,
+    gamma_order: str | None = None,
+    gamma_ascending: bool | None = None,
 ) -> list[StandaloneMarket]:
     markets: list[StandaloneMarket] = []
     standalone_candidates: dict[str, StandaloneMarket] = {}
@@ -670,7 +678,12 @@ async def fetch_candidate_markets(
     event_counts: Counter = Counter()
     pages_processed = 0
     tag_sem = asyncio.Semaphore(_effective_tag_fetch_concurrency())
-    async for batch in _iter_open_market_batches(session, max_pages=max_gamma_pages):
+    async for batch in _iter_open_market_batches(
+        session,
+        max_pages=max_gamma_pages,
+        order=gamma_order,
+        ascending=gamma_ascending,
+    ):
         for raw_market in batch:
             event_slug = _get_event_slug(raw_market)
             if event_slug:

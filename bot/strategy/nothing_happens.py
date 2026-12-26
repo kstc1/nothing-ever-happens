@@ -760,18 +760,32 @@ class NothingHappensRuntime:
             self._pending_entries_by_slug.pop(slug, None)
 
     async def _refresh_markets(self) -> None:
+        fetch_kwargs = {
+            "max_end_date_months": self.cfg.max_end_date_months,
+            "excluded_keywords": self.cfg.excluded_keywords,
+            "excluded_title_phrases": self.cfg.excluded_title_phrases,
+        }
         try:
-            markets = await fetch_candidate_markets(
+            markets_default = await fetch_candidate_markets(self.session, **fetch_kwargs)
+            markets_by_created = await fetch_candidate_markets(
                 self.session,
-                max_end_date_months=self.cfg.max_end_date_months,
-                excluded_keywords=self.cfg.excluded_keywords,
-                excluded_title_phrases=self.cfg.excluded_title_phrases,
+                **fetch_kwargs,
+                gamma_order="createdAt",
+                gamma_ascending=False,
             )
         except Exception as exc:
             self._last_error = f"markets_refresh_failed: {exc}"
             logger.warning("nothing_happens_markets_refresh_failed: %s", exc)
             self._publish_portfolio()
             return
+        default_slugs = {market.slug for market in markets_default}
+        by_slug = {market.slug: market for market in markets_default}
+        created_pass_only_count = 0
+        for market in markets_by_created:
+            if market.slug not in default_slugs:
+                created_pass_only_count += 1
+            by_slug[market.slug] = market
+        markets = sorted(by_slug.values(), key=lambda market: market.volume, reverse=True)
         previous = set(self._markets_by_slug)
         self._markets_by_slug = {market.slug: market for market in markets}
         self._market_in_range_by_slug = {
@@ -794,7 +808,13 @@ class NothingHappensRuntime:
             )
         logger.info(
             "nothing_happens_markets_refreshed",
-            extra={"count": len(markets), "timestamp": self._last_market_refresh_ts},
+            extra={
+                "count": len(markets),
+                "default_pass_count": len(markets_default),
+                "created_at_pass_count": len(markets_by_created),
+                "created_at_pass_only_count": created_pass_only_count,
+                "timestamp": self._last_market_refresh_ts,
+            },
         )
         await self._purge_excluded_pending_entries(reason="market_refresh_exclusion")
         self._publish_portfolio()

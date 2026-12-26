@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -714,8 +715,36 @@ async def test_refresh_markets_passes_max_end_date_months() -> None:
     with patch("bot.strategy.nothing_happens.fetch_candidate_markets", new=fetch_mock):
         await runtime._refresh_markets()
 
-    fetch_mock.assert_awaited_once()
-    assert fetch_mock.await_args.kwargs["max_end_date_months"] == 9
+    assert fetch_mock.await_count == 2
+    default_call, created_call = fetch_mock.await_args_list
+    assert default_call.kwargs["max_end_date_months"] == 9
+    assert "gamma_order" not in default_call.kwargs
+    assert created_call.kwargs["max_end_date_months"] == 9
+    assert created_call.kwargs["gamma_order"] == "createdAt"
+    assert created_call.kwargs["gamma_ascending"] is False
+
+
+@pytest.mark.asyncio
+async def test_refresh_markets_merges_created_at_pass() -> None:
+    runtime = _make_runtime()
+    default_market = _make_market(slug="default-only")
+    shared_market = _make_market(slug="shared-market")
+    created_only = _make_market(slug="created-only")
+    shared_from_created = replace(shared_market, volume=9999.0)
+
+    async def fetch_side_effect(*args, **kwargs):
+        if kwargs.get("gamma_order") == "createdAt":
+            return [created_only, shared_from_created]
+        return [default_market, shared_market]
+
+    with patch(
+        "bot.strategy.nothing_happens.fetch_candidate_markets",
+        new=AsyncMock(side_effect=fetch_side_effect),
+    ):
+        await runtime._refresh_markets()
+
+    assert set(runtime._markets_by_slug) == {"default-only", "shared-market", "created-only"}
+    assert runtime._markets_by_slug["shared-market"].volume == 9999.0
 
 
 @pytest.mark.asyncio
