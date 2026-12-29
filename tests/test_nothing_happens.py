@@ -1,5 +1,4 @@
 import asyncio
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -15,7 +14,7 @@ from bot.risk_controls import RiskConfig, RiskController
 from bot.standalone_markets import build_standalone_market
 from bot.standalone_markets import filter_standalone_markets
 from bot.standalone_markets import StandaloneMarket
-from bot.standalone_markets import fetch_all_open_markets
+from bot.standalone_markets import GammaMarketFetchError
 from bot.standalone_markets import fetch_candidate_markets
 from bot.strategy.nothing_happens import (
     NothingHappensRuntime,
@@ -715,36 +714,8 @@ async def test_refresh_markets_passes_max_end_date_months() -> None:
     with patch("bot.strategy.nothing_happens.fetch_candidate_markets", new=fetch_mock):
         await runtime._refresh_markets()
 
-    assert fetch_mock.await_count == 2
-    default_call, created_call = fetch_mock.await_args_list
-    assert default_call.kwargs["max_end_date_months"] == 9
-    assert "gamma_order" not in default_call.kwargs
-    assert created_call.kwargs["max_end_date_months"] == 9
-    assert created_call.kwargs["gamma_order"] == "createdAt"
-    assert created_call.kwargs["gamma_ascending"] is False
-
-
-@pytest.mark.asyncio
-async def test_refresh_markets_merges_created_at_pass() -> None:
-    runtime = _make_runtime()
-    default_market = _make_market(slug="default-only")
-    shared_market = _make_market(slug="shared-market")
-    created_only = _make_market(slug="created-only")
-    shared_from_created = replace(shared_market, volume=9999.0)
-
-    async def fetch_side_effect(*args, **kwargs):
-        if kwargs.get("gamma_order") == "createdAt":
-            return [created_only, shared_from_created]
-        return [default_market, shared_market]
-
-    with patch(
-        "bot.strategy.nothing_happens.fetch_candidate_markets",
-        new=AsyncMock(side_effect=fetch_side_effect),
-    ):
-        await runtime._refresh_markets()
-
-    assert set(runtime._markets_by_slug) == {"default-only", "shared-market", "created-only"}
-    assert runtime._markets_by_slug["shared-market"].volume == 9999.0
+    assert fetch_mock.await_count == 1
+    assert fetch_mock.await_args.kwargs["max_end_date_months"] == 9
 
 
 @pytest.mark.asyncio
@@ -758,7 +729,7 @@ async def test_refresh_markets_preserves_existing_universe_on_fetch_failure() ->
     }
     runtime._enqueue_pending_entry(pending_market)
 
-    with patch("bot.strategy.nothing_happens.fetch_candidate_markets", new=AsyncMock(side_effect=RuntimeError("gamma failed"))):
+    with patch("bot.strategy.nothing_happens.fetch_candidate_markets", new=AsyncMock(side_effect=GammaMarketFetchError("gamma failed"))):
         await runtime._refresh_markets()
 
     assert set(runtime._markets_by_slug) == {existing_market.slug, pending_market.slug}
@@ -1265,24 +1236,6 @@ def test_record_local_fill_sets_shutdown_after_max_new_positions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_all_open_markets_retries_rate_limited_page() -> None:
-    session = StubGammaSession(
-        [
-            StubGammaResponse(payload=[], status=429, headers={"Retry-After": "3.5"}),
-            StubGammaResponse(payload=[{"slug": "market-1"}], status=200),
-        ]
-    )
-
-    with patch("bot.standalone_markets.asyncio.sleep", new=AsyncMock()) as sleep_mock:
-        markets = await fetch_all_open_markets(session)
-
-    assert markets == [{"slug": "market-1"}]
-    assert session.calls == 2
-    assert sleep_mock.await_count >= 1
-    assert sleep_mock.await_args_list[0].args == (3.5,)
-
-
-@pytest.mark.asyncio
 async def test_fetch_candidate_markets_streams_batches_without_full_snapshot() -> None:
     batch = [
         {
@@ -1325,10 +1278,9 @@ async def test_fetch_candidate_markets_streams_batches_without_full_snapshot() -
             "endDate": _FUTURE_END_DATE,
         },
     ]
-    session = StubGammaSession([StubGammaResponse(payload=batch, status=200)])
+    session = StubGammaSession([StubGammaResponse(payload={"markets": batch}, status=200)])
 
-    with patch("bot.standalone_markets.asyncio.sleep", new=AsyncMock()):
-        markets = await fetch_candidate_markets(session)
+    markets = await fetch_candidate_markets(session)
 
     assert [market.slug for market in markets] == ["will-it-rain"]
     assert session.calls == 1

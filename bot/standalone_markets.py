@@ -9,7 +9,7 @@ import json
 import logging
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -21,14 +21,12 @@ except OSError:
     _LIBC = None
 
 GAMMA_API = "https://gamma-api.polymarket.com"
-PAGE_LIMIT = 1000
+PAGE_LIMIT = 100
 DEFAULT_MAX_END_DATE_MONTHS = 3
-PAGE_DELAY_SEC = 0.2
-PAGE_BURST_SIZE = 10
-PAGE_BURST_PAUSE_SEC = 2.0
 PAGE_MAX_RETRIES = 8
 PAGE_RETRY_BASE_DELAY_SEC = 1.0
 PAGE_RETRY_MAX_DELAY_SEC = 30.0
+RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
 GC_COLLECT_INTERVAL_PAGES = 20
 TAG_FETCH_CONCURRENCY = 3
 TAG_FETCH_TIMEOUT_SEC = 15.0
@@ -386,35 +384,6 @@ def _passes_candidate_filters(
     return True
 
 
-async def _passes_candidate_filters_async(
-    session: aiohttp.ClientSession,
-    market: dict,
-    *,
-    max_end_date_months: int,
-    excluded_keywords: frozenset[str],
-    excluded_title_phrases: frozenset[str],
-    tag_fetch_semaphore: asyncio.Semaphore,
-) -> tuple[bool, str]:
-    """Structural + exclusions; resolves tag blob via /markets/{{id}}/tags when keywords are configured."""
-    if not _is_binary_yes_no(market):
-        return False, ""
-    if _is_sports_market(market):
-        return False, ""
-    if _has_excluded_title_phrase(market, excluded_title_phrases):
-        return False, ""
-    if not _ends_within_window(market, max_end_date_months=max_end_date_months):
-        return False, ""
-
-    tag_blob = ""
-    if excluded_keywords:
-        tag_blob = await _resolve_market_tag_keyword_blob(
-            session, market, tag_fetch_semaphore=tag_fetch_semaphore
-        )
-        if _tag_blob_matches_excluded_keywords(tag_blob, excluded_keywords):
-            return False, tag_blob
-    return True, tag_blob
-
-
 def _parse_probability_pair(value) -> tuple[float, float]:
     prices = _load_json_list(value)
     if len(prices) < 2:
@@ -507,100 +476,86 @@ def _parse_retry_after_seconds(headers) -> float | None:
     return val
 
 
-async def _iter_open_market_batches(
-    session: aiohttp.ClientSession,
-    *,
-    max_pages: int | None = None,
-    order: str | None = None,
-    ascending: bool | None = None,
-):
-    offset = 0
-    pages_in_burst = 0
+def _gamma_fetch_error(message: str) -> GammaMarketFetchError:
+    logger.error("%s", message)
+    return GammaMarketFetchError(message)
+
+
+def _parse_keyset_payload(payload, cursor: str) -> tuple[list[dict], str]:
+    markets = payload.get("markets") if isinstance(payload, dict) else None
+    if not isinstance(markets, list) or not all(isinstance(row, dict) for row in markets):
+        raise _gamma_fetch_error(f"gamma_markets_unexpected_payload cursor={cursor!r}")
+    next_cursor = payload.get("next_cursor") or ""
+    if not isinstance(next_cursor, str):
+        raise _gamma_fetch_error(f"gamma_markets_unexpected_cursor cursor={cursor!r}")
+    if next_cursor and next_cursor == cursor:
+        raise _gamma_fetch_error(f"gamma_markets_repeated_cursor cursor={cursor!r}")
+    return markets, next_cursor
+
+
+async def _fetch_keyset_page(session: aiohttp.ClientSession, cursor: str) -> tuple[list[dict], str]:
+    """One /markets/keyset page. Transient failures retry the same cursor."""
+    params = {"active": "true", "closed": "false", "limit": str(PAGE_LIMIT)}
+    if cursor:
+        params["after_cursor"] = cursor
     retries = 0
-    pages_fetched = 0
     while True:
-        params: dict[str, str] = {
-            "active": "true",
-            "closed": "false",
-            "limit": str(PAGE_LIMIT),
-            "offset": str(offset),
-        }
-        if order is not None:
-            params["order"] = order
-        if ascending is not None:
-            params["ascending"] = "true" if ascending else "false"
+        retry_after = None
         try:
             async with session.get(
-                f"{GAMMA_API}/markets",
+                f"{GAMMA_API}/markets/keyset",
                 params=params,
                 headers={"User-Agent": "polymarket-scanner/1.0"},
                 timeout=15.0,
             ) as resp:
                 resp.raise_for_status()
-                batch = await resp.json()
+                payload = await resp.json()
+            return _parse_keyset_payload(payload, cursor)
         except aiohttp.ClientResponseError as exc:
-            if exc.status == 422:
-                # Gamma often returns 422 once offset exceeds the listable catalog (e.g. offset=10100).
-                # Treat as end-of-pagination instead of failing the entire refresh.
-                logger.warning(
-                    "gamma_markets_fetch_offset_closed offset=%d status=422",
-                    offset,
-                )
-                return
-            if exc.status in (429, 500, 502, 503, 504) and retries < PAGE_MAX_RETRIES:
-                retry_after = _parse_retry_after_seconds(exc.headers)
-                delay = retry_after if retry_after is not None else min(
-                    PAGE_RETRY_BASE_DELAY_SEC * (2 ** retries),
-                    PAGE_RETRY_MAX_DELAY_SEC,
-                )
-                retries += 1
-                logger.warning(
-                    "gamma_markets_rate_limited_or_error offset=%d status=%s retry=%d delay=%.2f",
-                    offset,
-                    exc.status,
-                    retries,
-                    delay,
-                )
-                await asyncio.sleep(delay)
-                continue
-            logger.warning(
-                "gamma_markets_fetch_aborted offset=%d status=%s err=%s",
-                offset,
-                exc.status,
-                exc,
-            )
-            raise GammaMarketFetchError(f"gamma_markets_fetch_aborted offset={offset} status={exc.status}") from exc
-        except aiohttp.ClientError as exc:
-            logger.warning("gamma_markets_fetch_failed offset=%d err=%s", offset, exc)
-            raise GammaMarketFetchError("gamma_markets_fetch_failed") from exc
-        except asyncio.TimeoutError as exc:
-            logger.warning("gamma_markets_fetch_timeout offset=%d", offset)
-            if retries < PAGE_MAX_RETRIES:
-                delay = min(
-                    PAGE_RETRY_BASE_DELAY_SEC * (2 ** retries),
-                    PAGE_RETRY_MAX_DELAY_SEC,
-                )
-                retries += 1
-                await asyncio.sleep(delay)
-                continue
-            raise GammaMarketFetchError("gamma_markets_fetch_timeout") from exc
+            if exc.status not in RETRYABLE_HTTP_STATUSES:
+                raise _gamma_fetch_error(
+                    f"gamma_markets_fetch_aborted cursor={cursor!r} status={exc.status} err={exc}"
+                ) from exc
+            retry_after = _parse_retry_after_seconds(exc.headers)
+            failure = exc
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError) as exc:
+            failure = exc
+        except (aiohttp.ClientError, ValueError) as exc:
+            raise _gamma_fetch_error(f"gamma_markets_fetch_failed cursor={cursor!r} err={exc!r}") from exc
 
-        retries = 0
-        if not isinstance(batch, list) or not batch:
-            return
+        if retries >= PAGE_MAX_RETRIES:
+            raise _gamma_fetch_error(
+                f"gamma_markets_retries_exhausted cursor={cursor!r} err={failure!r}"
+            ) from failure
+        delay = retry_after if retry_after is not None else min(
+            PAGE_RETRY_BASE_DELAY_SEC * (2**retries),
+            PAGE_RETRY_MAX_DELAY_SEC,
+        )
+        retries += 1
+        logger.warning(
+            "gamma_markets_fetch_retry cursor=%r retry=%d delay=%.2f err=%r",
+            cursor,
+            retries,
+            delay,
+            failure,
+        )
+        await asyncio.sleep(delay)
 
+
+async def _iter_open_market_batches(
+    session: aiohttp.ClientSession,
+    *,
+    max_pages: int | None = None,
+):
+    """Yield every open market, page by page. ``max_pages`` truncates for scripts."""
+    cursor = ""
+    pages_fetched = 0
+    while True:
+        batch, cursor = await _fetch_keyset_page(session, cursor)
         yield batch
-
         pages_fetched += 1
-        if max_pages is not None and pages_fetched >= max_pages:
+        if not cursor or (max_pages is not None and pages_fetched >= max_pages):
             return
-
-        offset += len(batch)
-        pages_in_burst += 1
-        await asyncio.sleep(PAGE_DELAY_SEC)
-        if pages_in_burst >= PAGE_BURST_SIZE:
-            await asyncio.sleep(PAGE_BURST_PAUSE_SEC)
-            pages_in_burst = 0
 
 
 def _maybe_collect_gc(pages_processed: int) -> None:
@@ -669,63 +624,74 @@ async def fetch_candidate_markets(
     excluded_keywords: frozenset[str] = frozenset(),
     excluded_title_phrases: frozenset[str] = frozenset(),
     max_gamma_pages: int | None = None,
-    gamma_order: str | None = None,
-    gamma_ascending: bool | None = None,
 ) -> list[StandaloneMarket]:
-    markets: list[StandaloneMarket] = []
-    standalone_candidates: dict[str, StandaloneMarket] = {}
-    standalone_no_event: list[StandaloneMarket] = []
+    # Only compact records survive the walk; raw rows are dropped page by page.
+    survivors: list[tuple[StandaloneMarket, dict]] = []
     event_counts: Counter = Counter()
     pages_processed = 0
-    tag_sem = asyncio.Semaphore(_effective_tag_fetch_concurrency())
-    async for batch in _iter_open_market_batches(
-        session,
-        max_pages=max_gamma_pages,
-        order=gamma_order,
-        ascending=gamma_ascending,
-    ):
+    rows_processed = 0
+    async for batch in _iter_open_market_batches(session, max_pages=max_gamma_pages):
         for raw_market in batch:
             event_slug = _get_event_slug(raw_market)
             if event_slug:
                 event_counts[event_slug] += 1
-
-            ok, tag_blob = await _passes_candidate_filters_async(
-                session,
+            if raw_market.get("negRisk") or not _passes_candidate_filters(
                 raw_market,
                 max_end_date_months=max_end_date_months,
-                excluded_keywords=excluded_keywords,
+                excluded_keywords=frozenset(),
                 excluded_title_phrases=excluded_title_phrases,
-                tag_fetch_semaphore=tag_sem,
-            )
-            if not ok:
+            ):
                 continue
-            if excluded_keywords:
-                raw_market[_RESOLVED_TAG_BLOB_KEY] = tag_blob
-            if raw_market.get("negRisk"):
-                continue
-
             market = build_standalone_market(raw_market)
             if market is None:
                 continue
-
-            if not event_slug:
-                standalone_no_event.append(market)
-                continue
-
-            if event_counts[event_slug] == 1:
-                standalone_candidates[event_slug] = market
-                continue
-
-            standalone_candidates.pop(event_slug, None)
+            tag_source = {key: raw_market.get(key) for key in ("id", "slug", "tags")}
+            survivors.append((market, tag_source))
+        rows_processed += len(batch)
         pages_processed += 1
         _maybe_collect_gc(pages_processed)
         del batch
-    markets.extend(standalone_no_event)
-    markets.extend(standalone_candidates.values())
+
+    standalone = [
+        (market, tag_source)
+        for market, tag_source in survivors
+        if not market.event_slug or event_counts[market.event_slug] == 1
+    ]
+    if excluded_keywords:
+        markets = await _exclude_by_tag_keywords(session, standalone, excluded_keywords)
+    else:
+        markets = [market for market, _ in standalone]
     markets.sort(key=lambda market: market.volume, reverse=True)
+    logger.info(
+        "gamma_candidate_discovery pages=%d rows=%d standalone=%d candidates=%d",
+        pages_processed,
+        rows_processed,
+        len(standalone),
+        len(markets),
+    )
     gc.collect()
     _trim_process_memory()
     return markets
+
+
+async def _exclude_by_tag_keywords(
+    session: aiohttp.ClientSession,
+    entries: list[tuple[StandaloneMarket, dict]],
+    excluded_keywords: frozenset[str],
+) -> list[StandaloneMarket]:
+    """Resolve tags (bounded by the tag semaphore) and drop keyword matches."""
+    tag_sem = asyncio.Semaphore(_effective_tag_fetch_concurrency())
+    blobs = await asyncio.gather(
+        *(
+            _resolve_market_tag_keyword_blob(session, tag_source, tag_fetch_semaphore=tag_sem)
+            for _, tag_source in entries
+        )
+    )
+    return [
+        replace(market, keyword_exclusion_blob=blob)
+        for (market, _), blob in zip(entries, blobs)
+        if not _tag_blob_matches_excluded_keywords(blob, excluded_keywords)
+    ]
 
 
 def _raw_market_contains_clob_token(raw_market: dict, token_id: str) -> bool:
