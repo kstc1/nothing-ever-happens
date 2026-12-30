@@ -418,9 +418,29 @@ def test_order_asset_id_kwargs_uses_position_id_when_book_version_v2() -> None:
 
 def test_order_asset_id_kwargs_uses_token_id_when_book_not_v2() -> None:
     client = object.__new__(PolymarketClobExchangeClient)
+    client.signature_type = 2
     client._book_version_by_token = {"999": "v1"}
 
     assert client._order_asset_id_kwargs("999") == {"token_id": "999"}
+
+
+def test_order_asset_id_kwargs_uses_position_id_when_book_version_absent_and_poly_1271() -> None:
+    client = object.__new__(PolymarketClobExchangeClient)
+    client.signature_type = 3
+    client._book_version_by_token = {}
+    client.client = SimpleNamespace(get_order_book=lambda _tid: {"market": "0x1", "bids": [], "asks": []})
+
+    assert client._order_asset_id_kwargs("555") == {"position_id": "555"}
+    assert client._book_version_by_token["555"] == PolymarketClobExchangeClient._BOOK_VERSION_ABSENT
+
+
+def test_cache_book_version_raises_when_absent_and_not_deposit_wallet() -> None:
+    client = object.__new__(PolymarketClobExchangeClient)
+    client.signature_type = 2
+    client._book_version_by_token = {}
+
+    with pytest.raises(ValueError, match="missing version"):
+        client._cache_book_version("1", {"bids": [], "asks": []})
 
 
 def test_get_open_orders_passes_market_with_asset_id() -> None:

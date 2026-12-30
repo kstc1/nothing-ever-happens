@@ -176,15 +176,39 @@ class PolymarketClobExchangeClient:
         except Exception as e:
             logger.warning("warm_token_cache failed for %s: %s", token_id[:20], e)
 
-    def _cache_book_version(self, token_id: str, raw_book) -> None:
+    _BOOK_VERSION_ABSENT = "_absent"
+
+    def _read_book_version_field(self, raw_book) -> str | None:
         if isinstance(raw_book, dict):
             version = raw_book.get("version")
         else:
             version = getattr(raw_book, "version", None)
         if version is None or str(version).strip() == "":
-            logger.error("clob_book_version_missing token_prefix=%s", str(token_id)[:20])
-            raise ValueError(f"CLOB order book missing version for token_id={token_id!r}")
-        self._book_version_by_token[str(token_id).strip()] = str(version).strip().lower()
+            return None
+        return str(version).strip().lower()
+
+    def _cache_book_version(self, token_id: str, raw_book) -> None:
+        tid = str(token_id).strip()
+        version = self._read_book_version_field(raw_book)
+        if version is not None:
+            self._book_version_by_token[tid] = version
+            return
+        if self.signature_type == 3:
+            logger.warning(
+                "clob_book_version_absent_infer_exchange_v3_for_poly_1271 token_prefix=%s",
+                tid[:20],
+            )
+            self._book_version_by_token[tid] = self._BOOK_VERSION_ABSENT
+            return
+        logger.error("clob_book_version_missing token_prefix=%s", tid[:20])
+        raise ValueError(f"CLOB order book missing version for token_id={token_id!r}")
+
+    def _uses_exchange_v3_signing(self, book_version: str) -> bool:
+        if book_version == "v2":
+            return True
+        if book_version == self._BOOK_VERSION_ABSENT and self.signature_type == 3:
+            return True
+        return False
 
     def _order_asset_id_kwargs(self, token_id: str) -> dict[str, str]:
         """Return token_id or position_id kwargs for OrderArgs (V3 when book version is v2)."""
@@ -195,7 +219,7 @@ class PolymarketClobExchangeClient:
             raw_book = self.client.get_order_book(tid)
             self._cache_book_version(tid, raw_book)
             version = self._book_version_by_token[tid]
-        if version == "v2":
+        if self._uses_exchange_v3_signing(version):
             logger.info(
                 "clob_order_signing_exchange_v3",
                 extra={"token_prefix": tid[:20], "book_version": version},
