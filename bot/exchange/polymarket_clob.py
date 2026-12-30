@@ -193,26 +193,21 @@ class PolymarketClobExchangeClient:
             return None
         return str(version).strip().lower()
 
-    def _read_clob_market_version(self, condition_id: str) -> str:
-        cid = str(condition_id).strip()
-        if not cid:
-            raise ValueError("condition_id is required to read CLOB market version")
-        self._clob_acquire()
-        raw = self.client.get_market(cid)
-        if isinstance(raw, dict):
-            version = raw.get("version")
-        else:
-            version = getattr(raw, "version", None)
-        if version is None or str(version).strip() == "":
-            logger.error("clob_market_version_missing condition_id_prefix=%s", cid[:18])
-            raise ValueError(f"CLOB market missing version for condition_id={condition_id!r}")
-        return str(version).strip().lower()
+    def _route_token_exchange_v2(self, token_id: str) -> _OrderSigningRoute:
+        tid = str(token_id).strip()
+        return _OrderSigningRoute({"token_id": tid}, None)
 
     def _route_for_book_version(self, token_id: str, book_version: str) -> _OrderSigningRoute:
         tid = str(token_id).strip()
         if book_version == "v2":
             return _OrderSigningRoute({"position_id": tid}, None)
         if book_version == "v1":
+            if self.signature_type == 3:
+                logger.info(
+                    "clob_book_v1_uses_exchange_v2_for_poly_1271 token_prefix=%s",
+                    tid[:20],
+                )
+                return self._route_token_exchange_v2(tid)
             return _OrderSigningRoute(
                 {"token_id": tid},
                 self._partial_create_order_options(version=1),
@@ -223,22 +218,6 @@ class PolymarketClobExchangeClient:
             tid[:20],
         )
         raise ValueError(f"unsupported CLOB book version {book_version!r}")
-
-    def _route_for_clob_market_version(self, token_id: str, market_version: str) -> _OrderSigningRoute:
-        tid = str(token_id).strip()
-        if market_version == "v1":
-            return _OrderSigningRoute(
-                {"token_id": tid},
-                self._partial_create_order_options(version=1),
-            )
-        if market_version == "v2":
-            return _OrderSigningRoute({"position_id": tid}, None)
-        logger.error(
-            "clob_unsupported_market_version market_version=%s token_prefix=%s",
-            market_version,
-            tid[:20],
-        )
-        raise ValueError(f"unsupported CLOB market version {market_version!r}")
 
     def _log_order_signing_route(
         self,
@@ -285,22 +264,19 @@ class PolymarketClobExchangeClient:
                 tid, route, source="book", book_version=book_version
             )
         elif self.signature_type == 3:
-            cid = (condition_id or "").strip()
-            if not cid:
-                logger.error(
-                    "clob_signing_route_missing_condition_id token_prefix=%s",
-                    tid[:20],
-                )
-                raise ValueError(
-                    f"CLOB book missing version and no condition_id for token_id={token_id!r}"
-                )
-            market_version = self._read_clob_market_version(cid)
-            route = self._route_for_clob_market_version(tid, market_version)
+            # CLOB /book often omits version on legacy markets. GET /markets version is API
+            # schema (usually "v1"), not the EIP-712 exchange contract. POLY_1271 cannot sign
+            # exchange v1 orders; use token_id on exchange v2 (SDK default).
+            logger.info(
+                "clob_book_version_absent_poly_1271_exchange_v2_token token_prefix=%s",
+                tid[:20],
+            )
+            route = self._route_token_exchange_v2(tid)
             self._log_order_signing_route(
                 tid,
                 route,
-                source="clob_market",
-                market_version=market_version,
+                source="book_version_absent",
+                book_version=None,
             )
         else:
             logger.error("clob_book_version_missing token_prefix=%s", tid[:20])

@@ -415,44 +415,32 @@ def test_resolve_signing_route_position_id_when_book_version_v2() -> None:
     assert route.create_options is None
 
 
-def test_resolve_signing_route_token_v1_when_book_version_v1() -> None:
+def test_resolve_signing_route_token_v1_when_book_version_v1_and_eoa() -> None:
     client = _route_client(
-        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"version": "v1"})
+        signature_type=2,
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"version": "v1"}),
     )
     route = client._resolve_order_signing_route("999")
     assert route.asset_kwargs == {"token_id": "999"}
     assert route.create_options is not None and route.create_options.version == 1
 
 
-def test_resolve_signing_route_token_v1_when_book_absent_and_clob_market_v1() -> None:
+def test_resolve_signing_route_exchange_v2_token_when_book_version_v1_and_poly_1271() -> None:
     client = _route_client(
-        client_stub=SimpleNamespace(
-            get_order_book=lambda _tid: {"bids": [], "asks": []},
-            get_market=lambda _cid: {"version": "v1"},
-        )
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"version": "v1"})
     )
-    route = client._resolve_order_signing_route("555", "0xcondition")
-    assert route.asset_kwargs == {"token_id": "555"}
-    assert route.create_options is not None and route.create_options.version == 1
+    route = client._resolve_order_signing_route("999")
+    assert route.asset_kwargs == {"token_id": "999"}
+    assert route.create_options is None
 
 
-def test_resolve_signing_route_position_id_when_book_absent_and_clob_market_v2() -> None:
-    client = _route_client(
-        client_stub=SimpleNamespace(
-            get_order_book=lambda _tid: {"bids": [], "asks": []},
-            get_market=lambda _cid: {"version": "v2"},
-        )
-    )
-    route = client._resolve_order_signing_route("555", "0xcondition")
-    assert route.asset_kwargs == {"position_id": "555"}
-
-
-def test_resolve_signing_route_raises_when_book_absent_without_condition_id() -> None:
+def test_resolve_signing_route_exchange_v2_token_when_book_absent_and_poly_1271() -> None:
     client = _route_client(
         client_stub=SimpleNamespace(get_order_book=lambda _tid: {"bids": [], "asks": []})
     )
-    with pytest.raises(ValueError, match="no condition_id"):
-        client._resolve_order_signing_route("555", None)
+    route = client._resolve_order_signing_route("555", "0xcondition")
+    assert route.asset_kwargs == {"token_id": "555"}
+    assert route.create_options is None
 
 
 def test_resolve_signing_route_raises_when_book_absent_and_not_deposit_wallet() -> None:
