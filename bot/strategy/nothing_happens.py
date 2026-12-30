@@ -1669,7 +1669,12 @@ class NothingHappensRuntime:
     ) -> EntryAttemptResult:
         try:
             await asyncio.wait_for(
-                _run_blocking(self.background_executor, self.exchange.warm_token_cache, market.no_token_id),
+                _run_blocking(
+                    self.background_executor,
+                    self.exchange.warm_token_cache,
+                    market.no_token_id,
+                    market.condition_id,
+                ),
                 timeout=10.0,
             )
         except Exception:
@@ -1705,6 +1710,7 @@ class NothingHappensRuntime:
                         side=Side.BUY,
                         price=entry_price,
                         size=round(shares, 6),
+                        condition_id=market.condition_id,
                     ),
                 ),
                 timeout=25.0,

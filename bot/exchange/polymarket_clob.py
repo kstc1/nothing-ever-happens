@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from bot.config import ExchangeConfig
@@ -32,6 +33,12 @@ SELL_RETRY_DELAY = 2.0
 TOKEN_DECIMAL_FACTOR = 10**6  # Both USDC and conditional tokens use 6 decimals on Polygon
 
 
+@dataclass(frozen=True)
+class _OrderSigningRoute:
+    asset_kwargs: dict[str, str]
+    create_options: Any | None
+
+
 class PolymarketClobExchangeClient:
     def __init__(
         self,
@@ -51,6 +58,7 @@ class PolymarketClobExchangeClient:
                 OrderArgs,
                 OrderPayload,
                 OrderType,
+                PartialCreateOrderOptions,
                 TradeParams,
             )
             from py_clob_client_v2.order_builder.constants import BUY, SELL
@@ -75,7 +83,8 @@ class PolymarketClobExchangeClient:
         self._trade_params = TradeParams
         self._buy = BUY
         self._sell = SELL
-        self._book_version_by_token: dict[str, str] = {}
+        self._partial_create_order_options = PartialCreateOrderOptions
+        self._signing_route_by_token: dict[str, _OrderSigningRoute] = {}
 
         client_kwargs: dict[str, Any] = {"chain_id": config.chain_id}
         if config.private_key:
@@ -163,7 +172,7 @@ class PolymarketClobExchangeClient:
             timestamp=timestamp,
         )
 
-    def warm_token_cache(self, token_id: str) -> None:
+    def warm_token_cache(self, token_id: str, condition_id: str | None = None) -> None:
         """Pre-fetch tick_size, neg_risk, fee_rate for a token so
         create_market_order doesn't hit the network on first trade."""
         try:
@@ -171,12 +180,9 @@ class PolymarketClobExchangeClient:
             self.client.get_tick_size(token_id)
             self.client.get_neg_risk(token_id)
             self.client.get_fee_rate_bps(token_id)
-            raw_book = self.client.get_order_book(token_id)
-            self._cache_book_version(token_id, raw_book)
+            self._resolve_order_signing_route(token_id, condition_id)
         except Exception as e:
             logger.warning("warm_token_cache failed for %s: %s", token_id[:20], e)
-
-    _BOOK_VERSION_ABSENT = "_absent"
 
     def _read_book_version_field(self, raw_book) -> str | None:
         if isinstance(raw_book, dict):
@@ -187,49 +193,121 @@ class PolymarketClobExchangeClient:
             return None
         return str(version).strip().lower()
 
-    def _cache_book_version(self, token_id: str, raw_book) -> None:
-        tid = str(token_id).strip()
-        version = self._read_book_version_field(raw_book)
-        if version is not None:
-            self._book_version_by_token[tid] = version
-            return
-        if self.signature_type == 3:
-            logger.warning(
-                "clob_book_version_absent_infer_exchange_v3_for_poly_1271 token_prefix=%s",
-                tid[:20],
-            )
-            self._book_version_by_token[tid] = self._BOOK_VERSION_ABSENT
-            return
-        logger.error("clob_book_version_missing token_prefix=%s", tid[:20])
-        raise ValueError(f"CLOB order book missing version for token_id={token_id!r}")
+    def _read_clob_market_version(self, condition_id: str) -> str:
+        cid = str(condition_id).strip()
+        if not cid:
+            raise ValueError("condition_id is required to read CLOB market version")
+        self._clob_acquire()
+        raw = self.client.get_market(cid)
+        if isinstance(raw, dict):
+            version = raw.get("version")
+        else:
+            version = getattr(raw, "version", None)
+        if version is None or str(version).strip() == "":
+            logger.error("clob_market_version_missing condition_id_prefix=%s", cid[:18])
+            raise ValueError(f"CLOB market missing version for condition_id={condition_id!r}")
+        return str(version).strip().lower()
 
-    def _uses_exchange_v3_signing(self, book_version: str) -> bool:
+    def _route_for_book_version(self, token_id: str, book_version: str) -> _OrderSigningRoute:
+        tid = str(token_id).strip()
         if book_version == "v2":
-            return True
-        if book_version == self._BOOK_VERSION_ABSENT and self.signature_type == 3:
-            return True
-        return False
-
-    def _order_asset_id_kwargs(self, token_id: str) -> dict[str, str]:
-        """Return token_id or position_id kwargs for OrderArgs (V3 when book version is v2)."""
-        tid = str(token_id).strip()
-        version = self._book_version_by_token.get(tid)
-        if version is None:
-            self._clob_acquire()
-            raw_book = self.client.get_order_book(tid)
-            self._cache_book_version(tid, raw_book)
-            version = self._book_version_by_token[tid]
-        if self._uses_exchange_v3_signing(version):
-            logger.info(
-                "clob_order_signing_exchange_v3",
-                extra={"token_prefix": tid[:20], "book_version": version},
+            return _OrderSigningRoute({"position_id": tid}, None)
+        if book_version == "v1":
+            return _OrderSigningRoute(
+                {"token_id": tid},
+                self._partial_create_order_options(version=1),
             )
-            return {"position_id": tid}
-        logger.info(
-            "clob_order_signing_token_id",
-            extra={"token_prefix": tid[:20], "book_version": version},
+        logger.error(
+            "clob_unsupported_book_version book_version=%s token_prefix=%s",
+            book_version,
+            tid[:20],
         )
-        return {"token_id": tid}
+        raise ValueError(f"unsupported CLOB book version {book_version!r}")
+
+    def _route_for_clob_market_version(self, token_id: str, market_version: str) -> _OrderSigningRoute:
+        tid = str(token_id).strip()
+        if market_version == "v1":
+            return _OrderSigningRoute(
+                {"token_id": tid},
+                self._partial_create_order_options(version=1),
+            )
+        if market_version == "v2":
+            return _OrderSigningRoute({"position_id": tid}, None)
+        logger.error(
+            "clob_unsupported_market_version market_version=%s token_prefix=%s",
+            market_version,
+            tid[:20],
+        )
+        raise ValueError(f"unsupported CLOB market version {market_version!r}")
+
+    def _log_order_signing_route(
+        self,
+        token_id: str,
+        route: _OrderSigningRoute,
+        *,
+        source: str,
+        book_version: str | None = None,
+        market_version: str | None = None,
+    ) -> None:
+        uses_position = "position_id" in route.asset_kwargs
+        if uses_position:
+            exchange_version = 3
+        elif route.create_options is not None and route.create_options.version is not None:
+            exchange_version = int(route.create_options.version)
+        else:
+            exchange_version = 2
+        logger.info(
+            "clob_order_signing_route",
+            extra={
+                "token_prefix": str(token_id).strip()[:20],
+                "source": source,
+                "book_version": book_version,
+                "market_version": market_version,
+                "uses_position_id": uses_position,
+                "exchange_version": exchange_version,
+            },
+        )
+
+    def _resolve_order_signing_route(
+        self, token_id: str, condition_id: str | None = None
+    ) -> _OrderSigningRoute:
+        tid = str(token_id).strip()
+        cached = self._signing_route_by_token.get(tid)
+        if cached is not None:
+            return cached
+
+        self._clob_acquire()
+        raw_book = self.client.get_order_book(tid)
+        book_version = self._read_book_version_field(raw_book)
+        if book_version is not None:
+            route = self._route_for_book_version(tid, book_version)
+            self._log_order_signing_route(
+                tid, route, source="book", book_version=book_version
+            )
+        elif self.signature_type == 3:
+            cid = (condition_id or "").strip()
+            if not cid:
+                logger.error(
+                    "clob_signing_route_missing_condition_id token_prefix=%s",
+                    tid[:20],
+                )
+                raise ValueError(
+                    f"CLOB book missing version and no condition_id for token_id={token_id!r}"
+                )
+            market_version = self._read_clob_market_version(cid)
+            route = self._route_for_clob_market_version(tid, market_version)
+            self._log_order_signing_route(
+                tid,
+                route,
+                source="clob_market",
+                market_version=market_version,
+            )
+        else:
+            logger.error("clob_book_version_missing token_prefix=%s", tid[:20])
+            raise ValueError(f"CLOB order book missing version for token_id={token_id!r}")
+
+        self._signing_route_by_token[tid] = route
+        return route
 
     def get_open_orders(self, token_id: str, *, condition_id: str | None = None) -> list[OpenOrder]:
         if not self.private_key:
@@ -323,13 +401,14 @@ class PolymarketClobExchangeClient:
 
         self._clob_acquire()
         side = self._buy if order.side == Side.BUY else self._sell
+        signing = self._resolve_order_signing_route(order.token_id, order.condition_id)
         order_args = self._order_args(
             price=order.price,
             size=order.size,
             side=side,
-            **self._order_asset_id_kwargs(order.token_id),
+            **signing.asset_kwargs,
         )
-        signed_order = self.client.create_order(order_args)
+        signed_order = self.client.create_order(order_args, signing.create_options)
         response: Any = self.client.post_order(signed_order, self._order_type.GTC)
 
         if not isinstance(response, dict):
@@ -390,14 +469,15 @@ class PolymarketClobExchangeClient:
             buffered_price = _clamp_probability(
                 market_price + allowed_slippage if order.side == Side.BUY else market_price - allowed_slippage
             )
+        signing = self._resolve_order_signing_route(order.token_id, order.condition_id)
         order_args = self._market_order_args(
             amount=order.amount,
             side=side,
             price=buffered_price,
             order_type=self._order_type.FAK,
-            **self._order_asset_id_kwargs(order.token_id),
+            **signing.asset_kwargs,
         )
-        signed_order = self.client.create_market_order(order_args)
+        signed_order = self.client.create_market_order(order_args, signing.create_options)
         response = self._post_order_with_sell_retry(signed_order, order)
 
         if not isinstance(response, dict):

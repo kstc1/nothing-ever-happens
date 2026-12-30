@@ -14,6 +14,7 @@ class LimitOrderIntent:
     side: Side
     price: float
     size: float
+    condition_id: str | None = None
 
     @property
     def notional(self) -> float:
@@ -28,6 +29,7 @@ class MarketOrderIntent:
     reference_price: float | None = None
     allowed_slippage: float | None = None
     price_cap: float | None = None
+    condition_id: str | None = None
 
     @property
     def price(self) -> float:

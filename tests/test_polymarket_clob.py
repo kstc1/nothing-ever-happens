@@ -6,8 +6,10 @@ import bot.exchange.polymarket_clob as polymarket_clob
 from bot.exchange.polymarket_clob import (
     DEFAULT_ALLOWED_SLIPPAGE,
     PolymarketClobExchangeClient,
+    _OrderSigningRoute,
     _extract_allowance_value,
 )
+from py_clob_client_v2.clob_types import PartialCreateOrderOptions
 from bot.proxy_wallet import ensure_conditional_token_approvals
 from bot.models import LimitOrderIntent, MarketOrderIntent, Side
 from bot.secret_str import SecretStr
@@ -47,8 +49,9 @@ class _MarketOrderStubClient:
         self.calculate_args = (token_id, side, amount, order_type)
         return 0.42
 
-    def create_market_order(self, order_args):
+    def create_market_order(self, order_args, options=None):
         self.created_args = order_args
+        self.created_options = options
         return {"signed": True, "order_args": order_args}
 
     def post_order(self, signed_order, order_type):
@@ -149,6 +152,26 @@ def test_get_trades_parses_maker_rows() -> None:
     assert trades[0].fee == pytest.approx(0.00144)
 
 
+def _market_order_test_client(stub: _MarketOrderStubClient, **extra) -> PolymarketClobExchangeClient:
+    client = object.__new__(PolymarketClobExchangeClient)
+    client.allow_trading = True
+    client._buy = "BUY"
+    client._sell = "SELL"
+    client._order_type = SimpleNamespace(FAK="FAK")
+    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
+    client._partial_create_order_options = PartialCreateOrderOptions
+    client._signing_route_by_token = {
+        "token": _OrderSigningRoute(
+            {"token_id": "token"},
+            PartialCreateOrderOptions(version=1),
+        )
+    }
+    client.client = stub
+    for key, value in extra.items():
+        setattr(client, key, value)
+    return client
+
+
 def test_check_order_readiness_fails_closed_on_unparseable_allowance() -> None:
     client = _make_client()
     client._asset_type = SimpleNamespace(COLLATERAL="collateral", CONDITIONAL="conditional")
@@ -167,14 +190,7 @@ def test_check_order_readiness_fails_closed_on_unparseable_allowance() -> None:
 def test_place_market_order_uses_ws_price_when_reference_provided() -> None:
     """When reference_price is set, skip the REST calculate_market_price call
     and use the WS price directly with slippage buffer."""
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
-    client.client = _MarketOrderStubClient()
+    client = _market_order_test_client(_MarketOrderStubClient())
 
     result = client.place_market_order(
         MarketOrderIntent(token_id="token", side=Side.BUY, amount=5.0, reference_price=0.4)
@@ -193,14 +209,7 @@ def test_place_market_order_uses_ws_price_when_reference_provided() -> None:
 
 def test_place_market_order_falls_back_to_rest_without_reference() -> None:
     """When reference_price is None, fall back to the REST calculate_market_price call."""
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
-    client.client = _MarketOrderStubClient()
+    client = _market_order_test_client(_MarketOrderStubClient())
 
     result = client.place_market_order(
         MarketOrderIntent(token_id="token", side=Side.BUY, amount=5.0)
@@ -217,18 +226,13 @@ def test_place_market_order_falls_back_to_rest_without_reference() -> None:
 
 def test_place_market_order_sell_uses_ws_price_with_negative_slippage() -> None:
     """SELL with reference_price skips both sync+sleep AND REST call."""
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     stub = _MarketOrderStubClient()
-    client.client = stub
     sync_calls = []
-    client._sync_balance_allowance = lambda *args, **kwargs: sync_calls.append(1)
+    client = _market_order_test_client(
+        stub,
+        _asset_type=SimpleNamespace(CONDITIONAL="CONDITIONAL"),
+        _sync_balance_allowance=lambda *args, **kwargs: sync_calls.append(1),
+    )
 
     result = client.place_market_order(
         MarketOrderIntent(token_id="token", side=Side.SELL, amount=10.0, reference_price=0.6)
@@ -245,18 +249,13 @@ def test_place_market_order_sell_uses_ws_price_with_negative_slippage() -> None:
 
 def test_place_market_order_sell_without_reference_syncs_and_uses_rest() -> None:
     """SELL without reference_price does sync+sleep then REST call."""
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     stub = _MarketOrderStubClient()
-    client.client = stub
     sync_calls = []
-    client._sync_balance_allowance = lambda *args, **kwargs: sync_calls.append(1)
+    client = _market_order_test_client(
+        stub,
+        _asset_type=SimpleNamespace(CONDITIONAL="CONDITIONAL"),
+        _sync_balance_allowance=lambda *args, **kwargs: sync_calls.append(1),
+    )
 
     import bot.exchange.polymarket_clob as _mod
     orig_delay = _mod.SELL_BALANCE_SYNC_DELAY
@@ -276,20 +275,15 @@ def test_place_market_order_sell_without_reference_syncs_and_uses_rest() -> None
 
 
 def test_place_market_order_buy_records_fill_price_in_probability_units() -> None:
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
-    client.client = _MarketOrderStubClient(
-        response={
-            "orderID": "o1",
-            "status": "matched",
-            "takingAmount": "10.435274",
-            "makingAmount": "4.999999",
-        }
+    client = _market_order_test_client(
+        _MarketOrderStubClient(
+            response={
+                "orderID": "o1",
+                "status": "matched",
+                "takingAmount": "10.435274",
+                "makingAmount": "4.999999",
+            }
+        )
     )
 
     result = client.place_market_order(
@@ -300,21 +294,16 @@ def test_place_market_order_buy_records_fill_price_in_probability_units() -> Non
 
 
 def test_place_market_order_sell_records_fill_price_in_probability_units() -> None:
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.allow_trading = True
-    client._buy = "BUY"
-    client._sell = "SELL"
-    client._order_type = SimpleNamespace(FAK="FAK")
-    client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
-    client._book_version_by_token = {"token": "v1"}
-    client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
-    client.client = _MarketOrderStubClient(
-        response={
-            "orderID": "o1",
-            "status": "matched",
-            "takingAmount": "3.081",
-            "makingAmount": "10.27",
-        }
+    client = _market_order_test_client(
+        _MarketOrderStubClient(
+            response={
+                "orderID": "o1",
+                "status": "matched",
+                "takingAmount": "3.081",
+                "makingAmount": "10.27",
+            }
+        ),
+        _asset_type=SimpleNamespace(CONDITIONAL="CONDITIONAL"),
     )
 
     result = client.place_market_order(
@@ -407,40 +396,72 @@ def test_ensure_conditional_token_approvals_requires_explicit_rpc() -> None:
         )
 
 
-def test_order_asset_id_kwargs_uses_position_id_when_book_version_v2() -> None:
+def _route_client(**kwargs) -> PolymarketClobExchangeClient:
     client = object.__new__(PolymarketClobExchangeClient)
-    client._book_version_by_token = {}
-    client.client = SimpleNamespace(get_order_book=lambda _tid: {"version": "v2"})
-
-    assert client._order_asset_id_kwargs("788332") == {"position_id": "788332"}
-    assert client._book_version_by_token["788332"] == "v2"
-
-
-def test_order_asset_id_kwargs_uses_token_id_when_book_not_v2() -> None:
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.signature_type = 2
-    client._book_version_by_token = {"999": "v1"}
-
-    assert client._order_asset_id_kwargs("999") == {"token_id": "999"}
+    client.signature_type = kwargs.get("signature_type", 3)
+    client._clob_acquire = lambda: None
+    client._signing_route_by_token = {}
+    client._partial_create_order_options = PartialCreateOrderOptions
+    client.client = kwargs.get("client_stub")
+    return client
 
 
-def test_order_asset_id_kwargs_uses_position_id_when_book_version_absent_and_poly_1271() -> None:
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.signature_type = 3
-    client._book_version_by_token = {}
-    client.client = SimpleNamespace(get_order_book=lambda _tid: {"market": "0x1", "bids": [], "asks": []})
+def test_resolve_signing_route_position_id_when_book_version_v2() -> None:
+    client = _route_client(
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"version": "v2"})
+    )
+    route = client._resolve_order_signing_route("788332")
+    assert route.asset_kwargs == {"position_id": "788332"}
+    assert route.create_options is None
 
-    assert client._order_asset_id_kwargs("555") == {"position_id": "555"}
-    assert client._book_version_by_token["555"] == PolymarketClobExchangeClient._BOOK_VERSION_ABSENT
+
+def test_resolve_signing_route_token_v1_when_book_version_v1() -> None:
+    client = _route_client(
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"version": "v1"})
+    )
+    route = client._resolve_order_signing_route("999")
+    assert route.asset_kwargs == {"token_id": "999"}
+    assert route.create_options is not None and route.create_options.version == 1
 
 
-def test_cache_book_version_raises_when_absent_and_not_deposit_wallet() -> None:
-    client = object.__new__(PolymarketClobExchangeClient)
-    client.signature_type = 2
-    client._book_version_by_token = {}
+def test_resolve_signing_route_token_v1_when_book_absent_and_clob_market_v1() -> None:
+    client = _route_client(
+        client_stub=SimpleNamespace(
+            get_order_book=lambda _tid: {"bids": [], "asks": []},
+            get_market=lambda _cid: {"version": "v1"},
+        )
+    )
+    route = client._resolve_order_signing_route("555", "0xcondition")
+    assert route.asset_kwargs == {"token_id": "555"}
+    assert route.create_options is not None and route.create_options.version == 1
 
+
+def test_resolve_signing_route_position_id_when_book_absent_and_clob_market_v2() -> None:
+    client = _route_client(
+        client_stub=SimpleNamespace(
+            get_order_book=lambda _tid: {"bids": [], "asks": []},
+            get_market=lambda _cid: {"version": "v2"},
+        )
+    )
+    route = client._resolve_order_signing_route("555", "0xcondition")
+    assert route.asset_kwargs == {"position_id": "555"}
+
+
+def test_resolve_signing_route_raises_when_book_absent_without_condition_id() -> None:
+    client = _route_client(
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"bids": [], "asks": []})
+    )
+    with pytest.raises(ValueError, match="no condition_id"):
+        client._resolve_order_signing_route("555", None)
+
+
+def test_resolve_signing_route_raises_when_book_absent_and_not_deposit_wallet() -> None:
+    client = _route_client(
+        signature_type=2,
+        client_stub=SimpleNamespace(get_order_book=lambda _tid: {"bids": [], "asks": []}),
+    )
     with pytest.raises(ValueError, match="missing version"):
-        client._cache_book_version("1", {"bids": [], "asks": []})
+        client._resolve_order_signing_route("1", "0xcondition")
 
 
 def test_get_open_orders_passes_market_with_asset_id() -> None:
