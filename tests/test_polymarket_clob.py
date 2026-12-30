@@ -172,6 +172,7 @@ def test_place_market_order_uses_ws_price_when_reference_provided() -> None:
     client._buy = "BUY"
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     client.client = _MarketOrderStubClient()
 
@@ -197,6 +198,7 @@ def test_place_market_order_falls_back_to_rest_without_reference() -> None:
     client._buy = "BUY"
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     client.client = _MarketOrderStubClient()
 
@@ -221,6 +223,7 @@ def test_place_market_order_sell_uses_ws_price_with_negative_slippage() -> None:
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
     client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     stub = _MarketOrderStubClient()
     client.client = stub
@@ -248,6 +251,7 @@ def test_place_market_order_sell_without_reference_syncs_and_uses_rest() -> None
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
     client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     stub = _MarketOrderStubClient()
     client.client = stub
@@ -277,6 +281,7 @@ def test_place_market_order_buy_records_fill_price_in_probability_units() -> Non
     client._buy = "BUY"
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     client.client = _MarketOrderStubClient(
         response={
@@ -301,6 +306,7 @@ def test_place_market_order_sell_records_fill_price_in_probability_units() -> No
     client._sell = "SELL"
     client._order_type = SimpleNamespace(FAK="FAK")
     client._asset_type = SimpleNamespace(CONDITIONAL="CONDITIONAL")
+    client._book_version_by_token = {"token": "v1"}
     client._market_order_args = lambda **kwargs: SimpleNamespace(**kwargs)
     client.client = _MarketOrderStubClient(
         response={
@@ -399,6 +405,22 @@ def test_ensure_conditional_token_approvals_requires_explicit_rpc() -> None:
             chain_id=137,
             rpc_url="",
         )
+
+
+def test_order_asset_id_kwargs_uses_position_id_when_book_version_v2() -> None:
+    client = object.__new__(PolymarketClobExchangeClient)
+    client._book_version_by_token = {}
+    client.client = SimpleNamespace(get_order_book=lambda _tid: {"version": "v2"})
+
+    assert client._order_asset_id_kwargs("788332") == {"position_id": "788332"}
+    assert client._book_version_by_token["788332"] == "v2"
+
+
+def test_order_asset_id_kwargs_uses_token_id_when_book_not_v2() -> None:
+    client = object.__new__(PolymarketClobExchangeClient)
+    client._book_version_by_token = {"999": "v1"}
+
+    assert client._order_asset_id_kwargs("999") == {"token_id": "999"}
 
 
 def test_get_open_orders_passes_market_with_asset_id() -> None:

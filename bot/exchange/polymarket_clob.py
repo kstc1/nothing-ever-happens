@@ -75,6 +75,7 @@ class PolymarketClobExchangeClient:
         self._trade_params = TradeParams
         self._buy = BUY
         self._sell = SELL
+        self._book_version_by_token: dict[str, str] = {}
 
         client_kwargs: dict[str, Any] = {"chain_id": config.chain_id}
         if config.private_key:
@@ -170,8 +171,41 @@ class PolymarketClobExchangeClient:
             self.client.get_tick_size(token_id)
             self.client.get_neg_risk(token_id)
             self.client.get_fee_rate_bps(token_id)
+            raw_book = self.client.get_order_book(token_id)
+            self._cache_book_version(token_id, raw_book)
         except Exception as e:
             logger.warning("warm_token_cache failed for %s: %s", token_id[:20], e)
+
+    def _cache_book_version(self, token_id: str, raw_book) -> None:
+        if isinstance(raw_book, dict):
+            version = raw_book.get("version")
+        else:
+            version = getattr(raw_book, "version", None)
+        if version is None or str(version).strip() == "":
+            logger.error("clob_book_version_missing token_prefix=%s", str(token_id)[:20])
+            raise ValueError(f"CLOB order book missing version for token_id={token_id!r}")
+        self._book_version_by_token[str(token_id).strip()] = str(version).strip().lower()
+
+    def _order_asset_id_kwargs(self, token_id: str) -> dict[str, str]:
+        """Return token_id or position_id kwargs for OrderArgs (V3 when book version is v2)."""
+        tid = str(token_id).strip()
+        version = self._book_version_by_token.get(tid)
+        if version is None:
+            self._clob_acquire()
+            raw_book = self.client.get_order_book(tid)
+            self._cache_book_version(tid, raw_book)
+            version = self._book_version_by_token[tid]
+        if version == "v2":
+            logger.info(
+                "clob_order_signing_exchange_v3",
+                extra={"token_prefix": tid[:20], "book_version": version},
+            )
+            return {"position_id": tid}
+        logger.info(
+            "clob_order_signing_token_id",
+            extra={"token_prefix": tid[:20], "book_version": version},
+        )
+        return {"token_id": tid}
 
     def get_open_orders(self, token_id: str, *, condition_id: str | None = None) -> list[OpenOrder]:
         if not self.private_key:
@@ -269,7 +303,7 @@ class PolymarketClobExchangeClient:
             price=order.price,
             size=order.size,
             side=side,
-            token_id=order.token_id,
+            **self._order_asset_id_kwargs(order.token_id),
         )
         signed_order = self.client.create_order(order_args)
         response: Any = self.client.post_order(signed_order, self._order_type.GTC)
@@ -333,11 +367,11 @@ class PolymarketClobExchangeClient:
                 market_price + allowed_slippage if order.side == Side.BUY else market_price - allowed_slippage
             )
         order_args = self._market_order_args(
-            token_id=order.token_id,
             amount=order.amount,
             side=side,
             price=buffered_price,
             order_type=self._order_type.FAK,
+            **self._order_asset_id_kwargs(order.token_id),
         )
         signed_order = self.client.create_market_order(order_args)
         response = self._post_order_with_sell_retry(signed_order, order)
