@@ -374,7 +374,7 @@ async def test_sync_positions_preserves_existing_holdings_on_fetch_failure() -> 
 
 
 @pytest.mark.asyncio
-async def test_sync_positions_sets_total_open_exposure_cap_to_cash_plus_mark_to_market() -> None:
+async def test_sync_positions_does_not_override_total_open_exposure_cap() -> None:
     exchange = StubExchange(collateral_balance=150.0)
     runtime = _make_runtime(wallet_address="0xwallet", exchange=exchange)
     runtime.risk.cfg.max_total_open_exposure_usd = 1_500.0
@@ -400,7 +400,7 @@ async def test_sync_positions_sets_total_open_exposure_cap_to_cash_plus_mark_to_
     ):
         await runtime._sync_positions()
 
-    assert runtime.risk.cfg.max_total_open_exposure_usd == pytest.approx(161.0)
+    assert runtime.risk.cfg.max_total_open_exposure_usd == pytest.approx(1_500.0)
 
 
 @pytest.mark.asyncio

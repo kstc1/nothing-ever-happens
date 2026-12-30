@@ -1050,7 +1050,6 @@ class NothingHappensRuntime:
             (0.0 if available_collateral_usd is None else max(0.0, float(available_collateral_usd)))
             + open_positions_mark_to_market
         )
-        self.risk.cfg.max_total_open_exposure_usd = portfolio_value_estimate
         logger.info(
             "nothing_happens_positions_synced",
             extra={
